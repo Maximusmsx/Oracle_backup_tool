@@ -6,14 +6,15 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QFileDialog, QTreeWidget,
     QTreeWidgetItem, QProgressBar, QMessageBox, QTextEdit, QComboBox,
     QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QGroupBox, QInputDialog,
-    QDialog, QDialogButtonBox
+    QDialog, QDialogButtonBox, QListWidget
 )
 from PyQt6.QtGui import QIcon, QDesktopServices
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QUrl
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QUrl, QSaveFile, QIODevice
 from db_logic import DatabaseManager, export_ddl_task, OBJECT_CATEGORIES, validate_table_exports, own_object_name, merge_package_selections
 from git_backup import protect_secret, reveal_secret, validate_git_config, upload_backup
 from backup_compare import generate_comparison
 from backup_restore import scan_backup, restore_backup
+from sql_directory import execute_sql_files, list_sql_files
 
 PLACEHOLDER_DATA = "__placeholder__"
 
@@ -181,22 +182,26 @@ class CompareWorker(QThread):
             self.finished.emit(False, str(error))
 
 
-class RestoreWorker(QThread):
+class DatabaseScriptWorker(QThread):
     progress = pyqtSignal(int)
     log = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, config, directory, selected_types):
+    def __init__(self, task, *task_args):
         super().__init__()
-        self.config, self.directory, self.selected_types = config, directory, selected_types
+        self.task, self.task_args = task, task_args
 
     def run(self):
         try:
-            message = restore_backup(self.config, self.directory, self.selected_types,
-                                     self.progress.emit, self.log.emit)
+            message = self.task(*self.task_args, self.progress.emit, self.log.emit)
             self.finished.emit(True, message)
         except Exception as error:
             self.finished.emit(False, str(error))
+
+
+class RestoreWorker(DatabaseScriptWorker):
+    def __init__(self, config, directory, selected_types):
+        super().__init__(restore_backup, config, directory, selected_types)
 
 
 class RestoreDialog(QDialog):
@@ -232,28 +237,63 @@ class RestoreDialog(QDialog):
                 if self.types.topLevelItem(i).checkState(0) == Qt.CheckState.Checked]
 
 
-class AllExportDialog(QDialog):
-    """导出所有配置前的选择弹框：每次默认全选。"""
-
-    def __init__(self, profiles, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("导出所有配置")
-        self.resize(560, 480)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("选择需要备份的配置（默认全选）："))
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["配置", "备份目录", "Git 上传"])
-        header = self.tree.header()
+class ProfileSelectionTree(QTreeWidget):
+    def __init__(self, profiles):
+        super().__init__()
+        self.setHeaderLabels(["配置", "备份目录", "Git 上传"])
+        header = self.header()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.setRootIsDecorated(False)
+        self.setRootIsDecorated(False)
         for name, profile in profiles.items():
             git_on = bool((profile.get("git") or {}).get("enabled"))
-            item = QTreeWidgetItem(self.tree, [name, profile.get("export_dir", ""),
-                                               "是" if git_on else ""])
+            item = QTreeWidgetItem(self, [name, profile.get("export_dir", ""),
+                                          "是" if git_on else ""])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(0, Qt.CheckState.Checked)
+
+    def check_names(self, names):
+        names = set(names)
+        for i in range(self.topLevelItemCount()):
+            item = self.topLevelItem(i)
+            item.setCheckState(0, Qt.CheckState.Checked
+                               if item.text(0) in names else Qt.CheckState.Unchecked)
+
+    def selected_names(self):
+        return [self.topLevelItem(i).text(0) for i in range(self.topLevelItemCount())
+                if self.topLevelItem(i).checkState(0) == Qt.CheckState.Checked]
+
+
+class AllExportDialog(QDialog):
+    """导出所有配置前的选择弹框：每次默认全选。"""
+
+    def __init__(self, profiles, parent=None, *, export_groups=None, save_groups=None):
+        super().__init__(parent)
+        self.profiles = profiles
+        self.export_groups = {} if export_groups is None else export_groups
+        self.save_groups = save_groups
+        self.group_bar = None
+        self.group_buttons = []
+        self.setWindowTitle("导出所有配置")
+        self.resize(560, 480)
+        layout = QVBoxLayout(self)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel("选择需要备份的配置（默认全选）："), 1)
+        layout.addLayout(heading)
+        self.tree = ProfileSelectionTree(profiles)
+
+        if self.save_groups is not None:
+            self.manage_group = QPushButton("管理分组")
+            for button, action in ((QPushButton("+ 添加分组"), self._add_group),
+                                   (self.manage_group, self._manage_groups)):
+                button.setAutoDefault(False)
+                button.clicked.connect(action)
+                heading.addWidget(button)
+            self.group_bar = QWidget()
+            self.group_bar.setFixedHeight(0)
+            layout.addWidget(self.group_bar)
+
         layout.addWidget(self.tree)
 
         select_row = QHBoxLayout()
@@ -278,13 +318,161 @@ class AllExportDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+        if self.group_bar is not None:
+            self._refresh_group_buttons()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.group_bar is not None and event.oldSize().width() != event.size().width():
+            self._layout_group_buttons()
+
+    def _layout_group_buttons(self):
+        margins = self.layout().contentsMargins()
+        available = max(1, self.width() - margins.left() - margins.right())
+        gap = self.layout().spacing()
+        x = y = row_height = 0
+        for button in self.group_buttons:
+            name = button.toolTip()
+            metrics = button.fontMetrics()
+            width = min(available, max(30, metrics.horizontalAdvance(name) + 16))
+            label = metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(0, width - 16))
+            button.setText(label.replace("&", "&&"))
+            height = button.sizeHint().height()
+            if x and x + width > available:
+                x = 0
+                y += row_height + gap
+                row_height = 0
+            button.setGeometry(x, y, width, height)
+            x += width + gap
+            row_height = max(row_height, height)
+        height = y + row_height
+        growth = height - self.group_bar.height()
+        self.group_bar.setFixedHeight(height)
+        if growth:
+            self.resize(self.width(), self.height() + growth)
+
+    def _refresh_group_buttons(self):
+        for button in self.group_buttons:
+            button.hide()
+            button.deleteLater()
+        self.group_buttons.clear()
+        for name, members in self.export_groups.items():
+            button = QPushButton(self.group_bar)
+            button.setToolTip(name)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda checked, names=members: self.tree.check_names(names))
+            self.group_buttons.append(button)
+        self._layout_group_buttons()
+        for button in self.group_buttons:
+            button.show()
+        self.group_bar.setVisible(bool(self.group_buttons))
+        self.manage_group.setEnabled(bool(self.group_buttons))
+
+    def _save_groups(self, dialog, groups):
+        if not self.save_groups(groups):
+            QMessageBox.warning(dialog, "保存失败", "无法保存分组，请查看主窗口日志后重试")
+            return
+        self.export_groups = groups
+        self._refresh_group_buttons()
+        dialog.accept()
+
+    def _manage_groups(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("管理分组")
+        layout = QVBoxLayout(dialog)
+        names = QListWidget()
+        names.addItems(self.export_groups)
+        layout.addWidget(names)
+
+        actions = QHBoxLayout()
+        up = QPushButton("上移")
+        down = QPushButton("下移")
+        remove = QPushButton("删除")
+        for button in (up, down, remove):
+            button.setAutoDefault(False)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+
+        def update_actions(row):
+            up.setEnabled(row > 0)
+            down.setEnabled(0 <= row < names.count() - 1)
+            remove.setEnabled(row >= 0)
+
+        def move(offset):
+            row = names.currentRow()
+            item = names.takeItem(row)
+            names.insertItem(row + offset, item)
+            names.setCurrentItem(item)
+
+        def delete():
+            row = names.currentRow()
+            names.takeItem(row)
+            names.setCurrentRow(min(row, names.count() - 1))
+
+        up.clicked.connect(lambda: move(-1))
+        down.clicked.connect(lambda: move(1))
+        remove.clicked.connect(delete)
+        names.currentRowChanged.connect(update_actions)
+        names.setCurrentRow(0)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        layout.addWidget(buttons)
+
+        def save():
+            order = [names.item(i).text() for i in range(names.count())]
+            self._save_groups(dialog, {name: self.export_groups[name] for name in order})
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _add_group(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("添加分组")
+        dialog.resize(540, 380)
+        layout = QVBoxLayout(dialog)
+        name_row = QHBoxLayout()
+        name_label = QLabel("分组名")
+        name_edit = QLineEdit()
+        name_label.setBuddy(name_edit)
+        name_row.addWidget(name_label)
+        name_row.addWidget(name_edit)
+        layout.addLayout(name_row)
+        tree = ProfileSelectionTree(self.profiles)
+        tree.check_names(self.selected_names())
+        layout.addWidget(tree)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        layout.addWidget(buttons)
+
+        def save():
+            name = name_edit.text().strip()
+            members = tree.selected_names()
+            if not name:
+                QMessageBox.warning(dialog, "提示", "请输入分组名")
+            elif name in self.export_groups:
+                QMessageBox.warning(dialog, "提示", "分组名已存在，请使用其他名称")
+            elif not members:
+                QMessageBox.warning(dialog, "提示", "请至少勾选一个配置")
+            else:
+                self._save_groups(dialog, {**self.export_groups, name: members})
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        name_edit.setFocus()
+        dialog.exec()
+        dialog.deleteLater()
+
     def _set_all(self, state):
         for i in range(self.tree.topLevelItemCount()):
             self.tree.topLevelItem(i).setCheckState(0, state)
 
     def selected_names(self):
-        return [self.tree.topLevelItem(i).text(0) for i in range(self.tree.topLevelItemCount())
-                if self.tree.topLevelItem(i).checkState(0) == Qt.CheckState.Checked]
+        return self.tree.selected_names()
 
     def _invert_selection(self):
         for i in range(self.tree.topLevelItemCount()):
@@ -303,6 +491,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "backup.ico")))
         self.resize(820, 880)
         self.profiles = {}       # {name: {user, password, conn_str, export_dir, selected_objects}}
+        self.export_groups = {}  # {分组名: [配置名]}
         self.current_profile = ""
         self.db_manager = None
         self._connection_identity = None
@@ -509,6 +698,9 @@ class MainWindow(QMainWindow):
         self.btn_restore = QPushButton("恢复备份")
         self.btn_restore.clicked.connect(self.start_restore)
         btn_row.addWidget(self.btn_restore)
+        self.btn_execute_sql = QPushButton("执行SQL")
+        self.btn_execute_sql.clicked.connect(self.start_execute_sql)
+        btn_row.addWidget(self.btn_execute_sql)
         btn_row.addStretch()
         self.btn_compare = QPushButton("生成修改说明")
         self.btn_compare.setStyleSheet(
@@ -600,6 +792,7 @@ class MainWindow(QMainWindow):
             raw = self._migrate_old_config(raw) if raw else {"profiles": {}, "last_profile": ""}
 
         self.profiles = raw.get("profiles", {})
+        self.export_groups = raw.get("export_groups") or {}
         last = raw.get("last_profile", "")
 
         self._populate_combo()
@@ -841,13 +1034,26 @@ class MainWindow(QMainWindow):
         self._write_config()
         self.log_output.append(f"配置 [{name}] 已保存")
 
-    def _write_config(self):
-        data = {"profiles": self.profiles, "last_profile": self.current_profile}
+    def _write_config(self, *, export_groups=None):
+        data = {"profiles": self.profiles, "last_profile": self.current_profile,
+                "export_groups": self.export_groups if export_groups is None else export_groups}
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
+            content = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
+            config_file = QSaveFile(CONFIG_FILE)
+            if not config_file.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(config_file.errorString())
+            if config_file.write(content) != len(content) or not config_file.commit():
+                raise OSError(config_file.errorString())
         except Exception as e:
             self.log_output.append(f"保存配置失败: {e}")
+            return False
+        return True
+
+    def _save_export_groups(self, export_groups):
+        if not self._write_config(export_groups=export_groups):
+            return False
+        self.export_groups = export_groups
+        return True
 
     def _collect_selections(self):
         # 已保存的选择作为兜底（处理未展开类型的占位符情况）
@@ -1125,25 +1331,19 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Git 上传失败", message)
 
     def browse_directory(self):
-        d = QFileDialog.getExistingDirectory(self, "选择备份目录")
+        d = QFileDialog.getExistingDirectory(self, "选择备份目录", self.dir_path.text().strip())
         if d:
             self.dir_path.setText(d)
 
     def _restore_running(self):
         if getattr(self, "restore_worker", None) and self.restore_worker.isRunning():
-            QMessageBox.warning(self, "恢复进行中", "请等待数据库恢复结束。")
+            QMessageBox.warning(self, "任务进行中", "请等待当前数据库脚本任务结束。")
             return True
         return False
 
     def start_restore(self):
-        if any(getattr(self, name, None) and getattr(self, name).isRunning()
-               for name in ("worker", "all_worker", "git_worker", "compare_worker", "restore_worker")):
-            QMessageBox.warning(self, "任务进行中", "请等待当前任务结束后再恢复。")
-            return
-        config = {"user": self.u_name.text().strip(), "password": self.u_pwd.text(),
-                  "conn_str": self.conn_str.text().strip()}
-        if not all(config.values()):
-            QMessageBox.warning(self, "连接配置不完整", "请先填写要恢复到的数据库连接配置。")
+        config = self._script_config("恢复")
+        if not config:
             return
         directory = QFileDialog.getExistingDirectory(self, "选择要恢复的备份日期目录（yyyy-mm-dd）",
                                                      self.dir_path.text().strip())
@@ -1170,17 +1370,58 @@ class MainWindow(QMainWindow):
             "将执行备份 DDL，覆盖可替换对象的定义；显式源 schema 限定名映射到目标用户。\n"
             "Oracle DDL 自动提交，不能回滚。发生错误将停止，已执行的修改保留。\n确定开始恢复？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
+        if reply == QMessageBox.StandardButton.Yes:
+            self._start_script_worker(RestoreWorker(config, directory, selected), "恢复")
+
+    def _script_config(self, action):
+        if any(getattr(self, name, None) and getattr(self, name).isRunning()
+               for name in ("worker", "all_worker", "git_worker", "compare_worker", "restore_worker")):
+            QMessageBox.warning(self, "任务进行中", f"请等待当前任务结束后再{action}。")
             return
+        config = {"user": self.u_name.text().strip(), "password": self.u_pwd.text(),
+                  "conn_str": self.conn_str.text().strip()}
+        if not all(config.values()):
+            QMessageBox.warning(self, "连接配置不完整", f"请先填写要{action}的目标数据库连接配置。")
+            return
+        return config
+
+    def start_execute_sql(self):
+        config = self._script_config("执行 SQL")
+        if not config:
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择存放 SQL 文件的目录",
+                                                     self.dir_path.text().strip())
+        if not directory:
+            return
+        try:
+            files = list_sql_files(directory)
+            if not files:
+                raise ValueError("该目录下没有 SQL 文件。")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "无法执行 SQL", str(error))
+            return
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "确认执行 SQL",
+            f"目标：{config['user']}@{config['conn_str']}\n目录：{directory}\n"
+            f"将按文件名顺序执行当前目录的 {len(files)} 个 SQL 文件。\n\n"
+            "发生执行错误将停止。Oracle DDL 和脚本显式提交的修改无法回滚。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        dialog.setDetailedText("\n".join(path.name for path in files))
+        if dialog.exec() == QMessageBox.StandardButton.Yes:
+            self._start_script_worker(DatabaseScriptWorker(execute_sql_files, config, files), "SQL 执行")
+
+    def _start_script_worker(self, worker, action):
+        self._script_action = action
         self._restore_disabled_widgets = [self.combo_profile, self.btn_save_profile, self.btn_delete_profile,
-            self.u_name, self.u_pwd, self.conn_str, self.btn_connect, self.btn_restore,
+            self.u_name, self.u_pwd, self.conn_str, self.btn_connect, self.btn_restore, self.btn_execute_sql,
             self.btn_export, self.btn_all_export, self.btn_compare, self.btn_git_upload,
             self.tree, self.tabs]
         for widget in self._restore_disabled_widgets:
             widget.setEnabled(False)
         self.progress_bar.setValue(0)
         self.log_output.clear()
-        self.restore_worker = RestoreWorker(config, directory, selected)
+        self.restore_worker = worker
         self.restore_worker.progress.connect(self.progress_bar.setValue)
         self.restore_worker.log.connect(self.log_output.append)
         self.restore_worker.finished.connect(self.on_restore_finished)
@@ -1193,9 +1434,9 @@ class MainWindow(QMainWindow):
         self._build_tree(saved_selections=self._collect_selections())
         self.log_output.append(message)
         if success:
-            QMessageBox.information(self, "恢复完成", message)
+            QMessageBox.information(self, f"{self._script_action}完成", message)
         else:
-            QMessageBox.critical(self, "恢复未完成", message)
+            QMessageBox.critical(self, f"{self._script_action}未完成", message)
 
     def start_comparison(self):
         if self._restore_running():
@@ -1385,7 +1626,8 @@ class MainWindow(QMainWindow):
         if not self.profiles:
             QMessageBox.warning(self, "提示", "没有任何已保存的配置")
             return
-        dialog = AllExportDialog(self.profiles, self)
+        dialog = AllExportDialog(self.profiles, self, export_groups=self.export_groups,
+                                 save_groups=self._save_export_groups)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         selected_names = dialog.selected_names()
@@ -1436,6 +1678,9 @@ class MainWindow(QMainWindow):
         if not name or name not in self.profiles:
             return
         del self.profiles[name]
+        for members in self.export_groups.values():
+            if name in members:
+                members.remove(name)
         idx = self.combo_profile.findText(name)
         if idx >= 0:
             self.combo_profile.blockSignals(True)
@@ -1455,7 +1700,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if any(getattr(self, name, None) and getattr(self, name).isRunning()
                for name in ("worker", "all_worker", "git_worker", "compare_worker", "restore_worker")):
-            QMessageBox.warning(self, "任务进行中", "请等待备份、恢复、上传或对比结束后再关闭程序。")
+            QMessageBox.warning(self, "任务进行中", "请等待当前任务结束后再关闭程序。")
             event.ignore()
             return
         if self.db_manager:

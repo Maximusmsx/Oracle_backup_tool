@@ -14,6 +14,9 @@ REPLACE_TYPES = {"TYPE", "TYPE BODY", "PACKAGE", "PACKAGE BODY", "FUNCTION",
                  "PROCEDURE", "VIEW", "SYNONYM", "TRIGGER", "LIBRARY"}
 COMPILE_TYPES = {"TYPE", "TYPE BODY", "PACKAGE", "PACKAGE BODY", "FUNCTION",
                  "PROCEDURE", "VIEW", "TRIGGER"}
+CREATE_MODIFIERS = {"EDITIONABLE", "NONEDITIONABLE", "FORCE", "NOFORCE", "UNIQUE",
+                    "BITMAP", "GLOBAL", "TEMPORARY"}
+PLSQL_CREATE_TYPES = {"PACKAGE", "FUNCTION", "PROCEDURE", "TRIGGER", "TYPE"}
 
 
 def sql_tokens(text):
@@ -66,6 +69,13 @@ def sql_tokens(text):
             yield token, start, i
 
 
+def create_kind_index(words):
+    index = 3 if words[1:2] == ["OR"] else 1
+    while index < len(words) and words[index] in CREATE_MODIFIERS:
+        index += 1
+    return index
+
+
 def split_sql(text):
     statements = []
     start = 0
@@ -73,19 +83,19 @@ def split_sql(text):
     plsql = False
     for token, a, b in sql_tokens(text):
         # SQL*Plus slash terminates PL/SQL, but is never sent to cursor.execute.
-        slash = token == "/" and not text[text.rfind("\n", 0, a) + 1:a].strip() and not text[b:text.find("\n", b) if "\n" in text[b:] else len(text)].strip()
+        line_end = text.find("\n", b) if token == "/" else -1
+        slash = token == "/" and not text[text.rfind("\n", 0, a) + 1:a].strip() and not text[b:line_end if line_end >= 0 else len(text)].strip()
         if slash or (token == ";" and not plsql):
             statement = text[start:a].strip()
             if head:
                 statements.append(statement)
             start, head, plsql = b, [], False
             continue
-        head.append(token.upper())
-        if head[0] in ("BEGIN", "DECLARE"):
-            plsql = True
-        if head[0] == "CREATE" and any(t in head[:8] for t in
-                ("PACKAGE", "FUNCTION", "PROCEDURE", "TRIGGER", "TYPE")):
-            plsql = True
+        if not head or (head[0] == "CREATE" and len(head) <= create_kind_index(head)):
+            head.append(token.upper())
+            kind = create_kind_index(head)
+            plsql = head[0] in ("BEGIN", "DECLARE") or (
+                head[0] == "CREATE" and kind < len(head) and head[kind] in PLSQL_CREATE_TYPES)
     if head:
         statements.append(text[start:].strip())
     return statements
@@ -116,6 +126,21 @@ def quote_name(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def created_object(tokens, words):
+    i = create_kind_index(words)
+    kind = words[i] if i < len(words) else ""
+    i += 1
+    if words[i:i + 1] == ["BODY"] or (kind == "MATERIALIZED" and i < len(words)):
+        kind += " " + words[i]
+        i += 1
+    if kind not in RESTORE_TYPES or i >= len(tokens):
+        return None, None
+    name = identifier(tokens[i][0])
+    if words[i + 1:i + 2] == ["."] and i + 2 < len(tokens):
+        return name, (kind, identifier(tokens[i + 2][0]))
+    return None, (kind, name)
+
+
 def prepare_statement(sql, target_user):
     """Only DDL emitted for supported objects; remap explicit owning-schema qualifiers."""
     tokens = list(sql_tokens(sql))
@@ -125,26 +150,10 @@ def prepare_statement(sql, target_user):
     object_key = None
     source_owner = None
     if words[0] == "CREATE":
-        i = 1
-        if words[i:i + 2] == ["OR", "REPLACE"]:
-            i += 2
-        while i < len(words) and words[i] in {
-                "EDITIONABLE", "NONEDITIONABLE", "FORCE", "NOFORCE", "UNIQUE",
-                "BITMAP", "GLOBAL", "TEMPORARY"}:
-            i += 1
-        kind = words[i] if i < len(words) else ""
-        i += 1
-        if words[i:i + 1] == ["BODY"] or kind == "MATERIALIZED":
-            kind += " " + words[i]
-            i += 1
-        if kind not in RESTORE_TYPES or i >= len(tokens):
+        source_owner, object_key = created_object(tokens, words)
+        if not object_key:
             raise ValueError("不支持的 CREATE 对象类型")
-        name = identifier(tokens[i][0])
-        if words[i + 1:i + 2] == ["."]:
-            source_owner = name
-            name = identifier(tokens[i + 2][0])
-        object_key = (kind, name)
-        if kind in REPLACE_TYPES and words[1:3] != ["OR", "REPLACE"]:
+        if object_key[0] in REPLACE_TYPES and words[1:3] != ["OR", "REPLACE"]:
             sql = sql[:tokens[0][2]] + " OR REPLACE" + sql[tokens[0][2]:]
             tokens = list(sql_tokens(sql))
     elif words[:2] == ["COMMENT", "ON"] and words[2:3] in (["TABLE"], ["COLUMN"]):
@@ -161,6 +170,38 @@ def prepare_statement(sql, target_user):
             if tokens[index + 1][0] == "." and identifier(token) == source_owner:
                 sql = sql[:a] + quote_name(target_user) + sql[b:]
     return sql, object_key
+
+
+def check_compilation(cursor, restored, log):
+    invalid = set(restored)
+    for _ in range(len(restored) + 1):
+        pending = set()
+        for kind, name in sorted(restored):
+            cursor.execute("SELECT status FROM user_objects WHERE object_type = :1 AND object_name = :2", [kind, name])
+            row = cursor.fetchone()
+            if not row or row[0] != "VALID":
+                pending.add((kind, name))
+        if not pending:
+            break
+        if pending == invalid and _ > 1:
+            break
+        invalid = pending
+        for kind, name in sorted(pending):
+            base = kind.replace(" BODY", "")
+            suffix = " BODY" if kind.endswith(" BODY") else " SPECIFICATION" if kind in ("PACKAGE", "TYPE") else ""
+            try:
+                cursor.execute(f"ALTER {base} {quote_name(name)} COMPILE{suffix}")
+            except Exception as error:
+                log(f"编译 {kind} {name}：{error}")
+    else:
+        pending = invalid
+    if pending:
+        for kind, name in sorted(pending):
+            cursor.execute("SELECT line, position, text FROM user_errors WHERE type = :1 AND name = :2 ORDER BY sequence", [kind, name])
+            log(f"未通过编译：{kind} {name}")
+            for line, position, text in cursor.fetchall():
+                log(f"  {line}:{position} {text}")
+        raise ValueError(f"{len(pending)} 个对象未通过编译，详情见日志")
 
 
 def restore_backup(config, directory, selected_types, progress, log):
@@ -239,35 +280,7 @@ def restore_backup(config, directory, selected_types, progress, log):
                 if key and key[0] in COMPILE_TYPES:
                     restored.add(key)
                 progress(int(processed / len(prepared) * 100))
-            invalid = set(restored)
-            for _ in range(len(restored) + 1):
-                pending = set()
-                for kind, name in sorted(restored):
-                    cursor.execute("SELECT status FROM user_objects WHERE object_type = :1 AND object_name = :2", [kind, name])
-                    row = cursor.fetchone()
-                    if not row or row[0] != "VALID":
-                        pending.add((kind, name))
-                if not pending:
-                    break
-                if pending == invalid and _ > 1:
-                    break
-                invalid = pending
-                for kind, name in sorted(pending):
-                    base = kind.replace(" BODY", "")
-                    suffix = " BODY" if kind.endswith(" BODY") else " SPECIFICATION" if kind in ("PACKAGE", "TYPE") else ""
-                    try:
-                        cursor.execute(f"ALTER {base} {quote_name(name)} COMPILE{suffix}")
-                    except Exception as error:
-                        log(f"编译 {kind} {name}：{error}")
-            else:
-                pending = invalid
-            if pending:
-                for kind, name in sorted(pending):
-                    cursor.execute("SELECT line, position, text FROM user_errors WHERE type = :1 AND name = :2 ORDER BY sequence", [kind, name])
-                    log(f"未通过编译：{kind} {name}")
-                    for line, position, text in cursor.fetchall():
-                        log(f"  {line}:{position} {text}")
-                raise ValueError(f"DDL 已执行，但 {len(pending)} 个对象未通过编译，详情见日志")
+            check_compilation(cursor, restored, log)
         finally:
             cursor.close()
     except Exception as error:

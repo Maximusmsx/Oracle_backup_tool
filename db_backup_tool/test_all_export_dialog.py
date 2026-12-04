@@ -64,6 +64,119 @@ class ExportSelectionTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_groups_persist_and_replace_the_export_selection(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(main, "CONFIG_FILE", os.path.join(folder, "config.json")):
+            window = main.MainWindow()
+            window.profiles = {name: make_profile(folder) for name in ("A", "B", "C")}
+            window._write_config()
+            window.close()
+            window = main.MainWindow()
+            self.assertEqual(window.export_groups, {})
+            dialog = main.AllExportDialog(window.profiles, window, export_groups=window.export_groups,
+                                          save_groups=window._save_export_groups)
+            add = next(button for button in dialog.findChildren(main.QPushButton)
+                       if button.text() == "+ 添加分组")
+
+            def fill_group(editor):
+                tree = editor.findChild(main.ProfileSelectionTree)
+                self.assertEqual(tree.selected_names(), ["A", "B", "C"])
+                name = editor.findChild(main.QLineEdit)
+                save = editor.findChild(main.QDialogButtonBox).button(
+                    main.QDialogButtonBox.StandardButton.Save)
+                with patch.object(main.QMessageBox, "warning") as warning:
+                    name.setText(" ")
+                    save.click()
+                    name.setText(" 日常 ")
+                    tree.check_names([])
+                    save.click()
+                    self.assertEqual(warning.call_count, 2)
+                tree.check_names(["A", "C"])
+                save.click()
+                return editor.result()
+
+            with patch.object(main.QDialog, "exec", new=fill_group):
+                add.click()
+            self.assertEqual(dialog.selected_names(), ["A", "B", "C"])
+            group_button = dialog.group_buttons[0]
+            self.assertEqual(group_button.text(), "日常")
+            group_button.click()
+            self.assertEqual(dialog.selected_names(), ["A", "C"])
+            dialog.reject()
+            window.close()
+
+            reopened = main.MainWindow()
+            self.assertEqual(reopened.export_groups, {"日常": ["A", "C"]})
+            self.assertEqual(list(reopened.profiles), ["A", "B", "C"])
+
+            def choose_group(export_dialog):
+                self.assertEqual(export_dialog.selected_names(), ["A", "B", "C"])
+                export_dialog.group_buttons[0].click()
+                return main.QDialog.DialogCode.Accepted
+
+            with patch.object(main.AllExportDialog, "exec", new=choose_group), \
+                 patch.object(main, "AllProfilesWorker") as factory:
+                factory.return_value.isRunning.return_value = False
+                reopened.start_all_export()
+                self.assertEqual(list(factory.call_args.args[0]), ["A", "C"])
+                factory.return_value.start.assert_called_once()
+            reopened.close()
+
+    def test_manage_groups_updates_buttons_and_persists_order(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(main, "CONFIG_FILE", os.path.join(folder, "config.json")):
+            window = main.MainWindow()
+            window.profiles = {"A": make_profile(folder), "B": make_profile(folder)}
+            original = {"甲": ["A"], "乙": ["B"], "丙": ["A", "B"]}
+            self.assertTrue(window._save_export_groups(original))
+            dialog = main.AllExportDialog(window.profiles, window, export_groups=window.export_groups,
+                                          save_groups=window._save_export_groups)
+
+            def manage(editor, save):
+                controls = {button.text(): button for button in editor.findChildren(main.QPushButton)}
+                self.assertFalse(controls["上移"].isEnabled())
+                controls["下移"].click()
+                controls["删除"].click()
+                controls["上移"].click()
+                controls["保存" if save else "取消"].click()
+                return editor.result()
+
+            with patch.object(main.QDialog, "exec", new=lambda editor: manage(editor, False)):
+                dialog.manage_group.click()
+            self.assertEqual(list(window.export_groups), list(original))
+            with patch.object(main.QDialog, "exec", new=lambda editor: manage(editor, True)):
+                dialog.manage_group.click()
+            self.assertEqual([button.text() for button in dialog.group_buttons], ["丙", "乙"])
+            dialog.group_buttons[1].click()
+            self.assertEqual(dialog.selected_names(), ["B"])
+            window.close()
+
+            reopened = main.MainWindow()
+            self.assertEqual(list(reopened.export_groups.items()), [("丙", ["A", "B"]), ("乙", ["B"])])
+            self.assertEqual(list(reopened.profiles), ["A", "B"])
+            reopened.close()
+
+    def test_group_buttons_wrap_and_grow_with_narrower_dialog(self):
+        groups = {f"分组{i}": ["A"] for i in range(20)}
+        dialog = main.AllExportDialog({"A": make_profile("")}, export_groups=groups,
+                                      save_groups=Mock(return_value=True))
+        dialog.resize(850, dialog.height())
+        dialog.show()
+        self.app.processEvents()
+        original_height = dialog.height()
+        original_bar_height = dialog.group_bar.height()
+        dialog.resize(500, original_height)
+        self.app.processEvents()
+        self.assertGreater(dialog.height(), original_height)
+        self.assertGreater(dialog.group_bar.height(), original_bar_height)
+        self.assertLess(dialog.group_buttons[0].width(), 73)
+        for button in dialog.group_buttons:
+            self.assertTrue(dialog.group_bar.rect().contains(button.geometry()))
+        dialog.resize(850, dialog.height())
+        self.app.processEvents()
+        self.assertEqual(dialog.group_bar.height(), original_bar_height)
+        dialog.close()
+
     def test_confirm_closes_dialog_and_starts_only_selected_profiles(self):
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(main, "CONFIG_FILE", os.path.join(folder, "config.json")):
