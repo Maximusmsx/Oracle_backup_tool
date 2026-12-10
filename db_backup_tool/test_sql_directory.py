@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -85,18 +86,21 @@ class SqlDirectoryTest(unittest.TestCase):
     def test_button_confirms_target_and_starts_only_after_yes(self):
         app = QApplication.instance() or QApplication([])
         path = self.write_sql("01.sql", "SELECT 1 FROM DUAL;")
-        with patch.object(main, "CONFIG_FILE", str(self.directory / "config.json")):
-            window = main.MainWindow()
+        self.enterContext(patch.object(main, "CONFIG_FILE", str(self.directory / "config.json")))
+        window = main.MainWindow()
         window.u_name.setText(CONFIG["user"])
         window.u_pwd.setText(CONFIG["password"])
         window.conn_str.setText(CONFIG["conn_str"])
-        with patch.object(main.QFileDialog, "getExistingDirectory", return_value=str(self.directory)), \
+        with patch.object(main.QFileDialog, "getExistingDirectory", return_value=str(self.directory)) as picker, \
                 patch.object(main.QMessageBox, "exec", return_value=main.QMessageBox.StandardButton.No) as confirm, \
                 patch.object(window, "_start_script_worker") as start:
             window.btn_execute_sql.click()
             start.assert_not_called()
+            saved = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["last_sql_dir"], str(self.directory))
             confirm.return_value = main.QMessageBox.StandardButton.Yes
             window.btn_execute_sql.click()
+            self.assertEqual(picker.call_args_list[1].args[2], str(self.directory))
             worker, action = start.call_args.args
             self.assertEqual(worker.task_args, (CONFIG, [path]))
             self.assertEqual(action, "SQL 执行")

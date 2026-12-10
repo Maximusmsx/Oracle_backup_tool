@@ -492,6 +492,7 @@ class MainWindow(QMainWindow):
         self.resize(820, 880)
         self.profiles = {}       # {name: {user, password, conn_str, export_dir, selected_objects}}
         self.export_groups = {}  # {分组名: [配置名]}
+        self.last_sql_dir = ""
         self.current_profile = ""
         self.db_manager = None
         self._connection_identity = None
@@ -793,6 +794,7 @@ class MainWindow(QMainWindow):
 
         self.profiles = raw.get("profiles", {})
         self.export_groups = raw.get("export_groups") or {}
+        self.last_sql_dir = raw.get("last_sql_dir", "")
         last = raw.get("last_profile", "")
 
         self._populate_combo()
@@ -1036,7 +1038,8 @@ class MainWindow(QMainWindow):
 
     def _write_config(self, *, export_groups=None):
         data = {"profiles": self.profiles, "last_profile": self.current_profile,
-                "export_groups": self.export_groups if export_groups is None else export_groups}
+                "export_groups": self.export_groups if export_groups is None else export_groups,
+                "last_sql_dir": self.last_sql_dir}
         try:
             content = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
             config_file = QSaveFile(CONFIG_FILE)
@@ -1389,10 +1392,12 @@ class MainWindow(QMainWindow):
         config = self._script_config("执行 SQL")
         if not config:
             return
-        directory = QFileDialog.getExistingDirectory(self, "选择存放 SQL 文件的目录",
-                                                     self.dir_path.text().strip())
+        start_dir = self.last_sql_dir or self.dir_path.text().strip()
+        directory = QFileDialog.getExistingDirectory(self, "选择存放 SQL 文件的目录", start_dir)
         if not directory:
             return
+        self.last_sql_dir = directory
+        self._write_config()
         try:
             files = list_sql_files(directory)
             if not files:
