@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QFileDialog, QTreeWidget,
     QTreeWidgetItem, QProgressBar, QMessageBox, QTextEdit, QComboBox,
     QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox, QGroupBox, QInputDialog,
-    QDialog, QDialogButtonBox, QListWidget
+    QDialog, QDialogButtonBox, QListWidget, QListWidgetItem
 )
 from PyQt6.QtGui import QIcon, QDesktopServices
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QUrl, QSaveFile, QIODevice
@@ -14,7 +14,7 @@ from db_logic import DatabaseManager, export_ddl_task, OBJECT_CATEGORIES, valida
 from git_backup import protect_secret, reveal_secret, validate_git_config, upload_backup
 from backup_compare import generate_comparison
 from backup_restore import scan_backup, restore_backup
-from sql_directory import execute_sql_files, list_sql_files
+from sql_directory import execute_sql_files_for_configs, list_sql_files
 
 PLACEHOLDER_DATA = "__placeholder__"
 
@@ -235,6 +235,172 @@ class RestoreDialog(QDialog):
     def selected_types(self):
         return [self.types.topLevelItem(i).text(0) for i in range(self.types.topLevelItemCount())
                 if self.types.topLevelItem(i).checkState(0) == Qt.CheckState.Checked]
+
+
+def sql_selection_key(directory):
+    return os.path.normcase(os.path.normpath(str(directory)))
+
+
+class ExecuteSqlDialog(QDialog):
+    """执行 SQL 前选择目标配置、脚本目录和目录内文件。"""
+
+    def __init__(self, profiles, current_name, directory, selections, parent=None):
+        super().__init__(parent)
+        self.profiles = profiles
+        self.selections = selections or {}
+        self.result_data = None
+        self._loaded_directory = ""
+        self.setWindowTitle("执行 SQL")
+        self.resize(780, 500)
+
+        layout = QVBoxLayout(self)
+        columns = QHBoxLayout()
+        layout.addLayout(columns, 1)
+
+        config_box = QGroupBox("配置选择")
+        config_box.setMaximumWidth(230)
+        config_layout = QVBoxLayout(config_box)
+        self.config_tree = QTreeWidget()
+        self.config_tree.setHeaderHidden(True)
+        self.config_tree.setRootIsDecorated(False)
+        for name in profiles:
+            item = QTreeWidgetItem(self.config_tree)
+            item.setText(0, name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked if name == current_name else Qt.CheckState.Unchecked)
+        config_layout.addWidget(self.config_tree)
+        columns.addWidget(config_box)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        path_row = QHBoxLayout()
+        path_row.addWidget(QLabel("路径选择"))
+        self.path_edit = QLineEdit(directory or "")
+        self.path_edit.setPlaceholderText("选择存放 SQL 文件的目录")
+        self.path_edit.editingFinished.connect(self._load_files)
+        path_row.addWidget(self.path_edit, 1)
+        browse = QPushButton("选择")
+        browse.clicked.connect(self._browse)
+        path_row.addWidget(browse)
+        right_layout.addLayout(path_row)
+
+        file_head = QHBoxLayout()
+        file_head.addWidget(QLabel("文件选择"))
+        file_head.addStretch()
+        btn_all = QPushButton("全选")
+        btn_invert = QPushButton("反选")
+        btn_all.clicked.connect(lambda: self._set_all_files(Qt.CheckState.Checked))
+        btn_invert.clicked.connect(self._invert_files)
+        file_head.addWidget(btn_all)
+        file_head.addWidget(btn_invert)
+        right_layout.addLayout(file_head)
+
+        self.file_list = QListWidget()
+        right_layout.addWidget(self.file_list, 1)
+        self.file_status = QLabel("")
+        self.file_status.setStyleSheet("color: #A16207;")
+        right_layout.addWidget(self.file_status)
+        columns.addWidget(right, 1)
+
+        note = QLabel("将按文件名顺序在每个勾选配置的数据库中执行勾选文件；发生错误会停止。Oracle DDL 和脚本显式提交的修改无法回滚。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认执行")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self._confirm)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._load_files()
+
+    def _browse(self):
+        current = self.path_edit.text().strip()
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择存放 SQL 文件的目录", current if os.path.isdir(current) else "")
+        if chosen:
+            self.path_edit.setText(os.path.normpath(chosen))
+            self._load_files()
+
+    def _load_files(self):
+        self.file_list.clear()
+        directory = self.path_edit.text().strip()
+        self._loaded_directory = directory
+        if not directory:
+            self.file_status.setText("请选择 SQL 文件目录")
+            return
+        if not os.path.isdir(directory):
+            self.file_status.setText("目录不存在")
+            return
+        try:
+            files = list_sql_files(directory)
+        except OSError as error:
+            self.file_status.setText(f"目录读取失败：{error}")
+            return
+        saved = self.selections.get(sql_selection_key(directory))
+        for path in files:
+            item = QListWidgetItem(path.name)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if saved is None or path.name in saved
+                               else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.file_list.addItem(item)
+        self.file_status.setText("" if files else "该目录下没有 SQL 文件")
+
+    def _set_all_files(self, state):
+        for row in range(self.file_list.count()):
+            self.file_list.item(row).setCheckState(state)
+
+    def _invert_files(self):
+        for row in range(self.file_list.count()):
+            item = self.file_list.item(row)
+            item.setCheckState(Qt.CheckState.Unchecked
+                               if item.checkState() == Qt.CheckState.Checked else Qt.CheckState.Checked)
+
+    def selected_config_names(self):
+        return [self.config_tree.topLevelItem(row).text(0)
+                for row in range(self.config_tree.topLevelItemCount())
+                if self.config_tree.topLevelItem(row).checkState(0) == Qt.CheckState.Checked]
+
+    def selected_files(self):
+        return [self.file_list.item(row).data(Qt.ItemDataRole.UserRole)
+                for row in range(self.file_list.count())
+                if self.file_list.item(row).checkState() == Qt.CheckState.Checked]
+
+    def _confirm(self):
+        directory = self.path_edit.text().strip()
+        if sql_selection_key(directory) != sql_selection_key(self._loaded_directory):
+            self._load_files()
+        names = self.selected_config_names()
+        if not names:
+            QMessageBox.warning(self, "未选择配置", "请至少勾选一个配置。")
+            return
+        if not directory or not os.path.isdir(directory):
+            QMessageBox.warning(self, "目录无效", "请选择有效的 SQL 文件目录。")
+            return
+        if self.file_list.count() == 0:
+            QMessageBox.warning(self, "没有 SQL 文件", "该目录下没有 SQL 文件。")
+            return
+        files = self.selected_files()
+        if not files:
+            QMessageBox.warning(self, "未选择文件", "请至少勾选一个 SQL 文件。")
+            return
+        invalid = []
+        for name in names:
+            profile = self.profiles.get(name, {})
+            if not profile.get("user", "").strip() or not profile.get("password") \
+                    or not profile.get("conn_str", "").strip():
+                invalid.append(name)
+        if invalid:
+            QMessageBox.warning(self, "配置不完整", "以下配置的数据库连接信息不完整：\n" + "、".join(invalid))
+            return
+        self.result_data = {
+            "names": names,
+            "directory": os.path.normpath(directory),
+            "files": files,
+        }
+        self.accept()
 
 
 class ProfileSelectionTree(QTreeWidget):
@@ -493,6 +659,7 @@ class MainWindow(QMainWindow):
         self.profiles = {}       # {name: {user, password, conn_str, export_dir, selected_objects}}
         self.export_groups = {}  # {分组名: [配置名]}
         self.last_sql_dir = ""
+        self.sql_file_selections = {}  # {规范化目录: [勾选文件名]}
         self.current_profile = ""
         self.db_manager = None
         self._connection_identity = None
@@ -795,6 +962,7 @@ class MainWindow(QMainWindow):
         self.profiles = raw.get("profiles", {})
         self.export_groups = raw.get("export_groups") or {}
         self.last_sql_dir = raw.get("last_sql_dir", "")
+        self.sql_file_selections = raw.get("sql_file_selections") or {}
         last = raw.get("last_profile", "")
 
         self._populate_combo()
@@ -1039,7 +1207,8 @@ class MainWindow(QMainWindow):
     def _write_config(self, *, export_groups=None):
         data = {"profiles": self.profiles, "last_profile": self.current_profile,
                 "export_groups": self.export_groups if export_groups is None else export_groups,
-                "last_sql_dir": self.last_sql_dir}
+                "last_sql_dir": self.last_sql_dir,
+                "sql_file_selections": self.sql_file_selections}
         try:
             content = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
             config_file = QSaveFile(CONFIG_FILE)
@@ -1376,10 +1545,15 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self._start_script_worker(RestoreWorker(config, directory, selected), "恢复")
 
-    def _script_config(self, action):
+    def _script_busy(self, action):
         if any(getattr(self, name, None) and getattr(self, name).isRunning()
                for name in ("worker", "all_worker", "git_worker", "compare_worker", "restore_worker")):
             QMessageBox.warning(self, "任务进行中", f"请等待当前任务结束后再{action}。")
+            return True
+        return False
+
+    def _script_config(self, action):
+        if self._script_busy(action):
             return
         config = {"user": self.u_name.text().strip(), "password": self.u_pwd.text(),
                   "conn_str": self.conn_str.text().strip()}
@@ -1388,33 +1562,51 @@ class MainWindow(QMainWindow):
             return
         return config
 
+    def _sql_profiles(self):
+        """SQL 执行可选配置；当前界面配置即使是未保存的新配置也加入候选。"""
+        profiles = {name: dict(profile) for name, profile in self.profiles.items()}
+        current = self.combo_profile.currentText().strip() or self.current_profile
+        if current:
+            profile = dict(profiles.get(current, {}))
+            profile.update({
+                "user": self.u_name.text().strip(),
+                "password": self.u_pwd.text(),
+                "conn_str": self.conn_str.text().strip(),
+            })
+            profiles[current] = profile
+        elif profiles:
+            current = next(iter(profiles))
+        return profiles, current
+
     def start_execute_sql(self):
-        config = self._script_config("执行 SQL")
-        if not config:
+        if self._script_busy("执行 SQL"):
+            return
+        profiles, current = self._sql_profiles()
+        if not profiles:
+            QMessageBox.warning(self, "没有配置", "请先填写或保存一个数据库连接配置。")
             return
         start_dir = self.last_sql_dir or self.dir_path.text().strip()
-        directory = QFileDialog.getExistingDirectory(self, "选择存放 SQL 文件的目录", start_dir)
-        if not directory:
+        dialog = ExecuteSqlDialog(profiles, current, start_dir, self.sql_file_selections, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.result_data:
             return
+        result = dialog.result_data
+        directory = result["directory"]
+        files = result["files"]
         self.last_sql_dir = directory
+        self.sql_file_selections[sql_selection_key(directory)] = [path.name for path in files]
         self._write_config()
-        try:
-            files = list_sql_files(directory)
-            if not files:
-                raise ValueError("该目录下没有 SQL 文件。")
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "无法执行 SQL", str(error))
-            return
-        dialog = QMessageBox(QMessageBox.Icon.Warning, "确认执行 SQL",
-            f"目标：{config['user']}@{config['conn_str']}\n目录：{directory}\n"
-            f"将按文件名顺序执行当前目录的 {len(files)} 个 SQL 文件。\n\n"
-            "发生执行错误将停止。Oracle DDL 和脚本显式提交的修改无法回滚。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
-        dialog.setTextFormat(Qt.TextFormat.PlainText)
-        dialog.setDefaultButton(QMessageBox.StandardButton.No)
-        dialog.setDetailedText("\n".join(path.name for path in files))
-        if dialog.exec() == QMessageBox.StandardButton.Yes:
-            self._start_script_worker(DatabaseScriptWorker(execute_sql_files, config, files), "SQL 执行")
+
+        configs = []
+        for name in result["names"]:
+            profile = profiles[name]
+            configs.append({
+                "name": name,
+                "user": profile["user"].strip(),
+                "password": profile["password"],
+                "conn_str": profile["conn_str"].strip(),
+            })
+        self._start_script_worker(
+            DatabaseScriptWorker(execute_sql_files_for_configs, configs, files), "SQL 执行")
 
     def _start_script_worker(self, worker, action):
         self._script_action = action

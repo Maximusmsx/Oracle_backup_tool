@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 import main
 import sql_directory
@@ -83,27 +84,114 @@ class SqlDirectoryTest(unittest.TestCase):
         self.db.conn.commit.assert_not_called()
         self.db.close.assert_called_once()
 
-    def test_button_confirms_target_and_starts_only_after_yes(self):
+    def test_execute_for_configs_runs_in_order_and_scales_progress(self):
+        configs = [dict(CONFIG, name="当前"), dict(CONFIG, name="其他")]
+        files = [self.write_sql("01.sql", "SELECT 1 FROM DUAL;")]
+        calls = []
+
+        def fake_execute(config, files_arg, progress, log):
+            calls.append((config["name"], files_arg))
+            progress(100)
+
+        progress = Mock()
+        with patch.object(sql_directory, "execute_sql_files", side_effect=fake_execute):
+            message = sql_directory.execute_sql_files_for_configs(configs, files, progress, Mock())
+        self.assertEqual(calls, [("当前", files), ("其他", files)])
+        self.assertEqual([call.args[0] for call in progress.call_args_list], [50, 100])
+        self.assertIn("2 个配置", message)
+
+    def test_execute_sql_dialog_defaults(self):
+        app = QApplication.instance() or QApplication([])
+        self.write_sql("01.sql", "SELECT 1 FROM DUAL;")
+        self.write_sql("02.sql", "SELECT 2 FROM DUAL;")
+        self.write_sql("03.sql", "SELECT 3 FROM DUAL;")
+        profiles = {
+            "当前": dict(CONFIG),
+            "其他": {"user": "other", "password": "x", "conn_str": "otherdb"},
+        }
+        key = main.sql_selection_key(str(self.directory))
+        dialog = main.ExecuteSqlDialog(
+            profiles, "当前", str(self.directory), {key: ["02.sql"]})
+        try:
+            self.assertEqual(dialog.path_edit.text(), str(self.directory))
+            config_states = {
+                dialog.config_tree.topLevelItem(row).text(0):
+                    dialog.config_tree.topLevelItem(row).checkState(0)
+                for row in range(dialog.config_tree.topLevelItemCount())
+            }
+            self.assertEqual(config_states, {"当前": Qt.CheckState.Checked, "其他": Qt.CheckState.Unchecked})
+            file_states = {
+                dialog.file_list.item(row).text(): dialog.file_list.item(row).checkState()
+                for row in range(dialog.file_list.count())
+            }
+            self.assertEqual(file_states, {
+                "01.sql": Qt.CheckState.Unchecked,
+                "02.sql": Qt.CheckState.Checked,
+                "03.sql": Qt.CheckState.Unchecked,
+            })
+            dialog._confirm()
+            self.assertEqual(dialog.result_data["names"], ["当前"])
+            self.assertEqual(dialog.result_data["directory"], os.path.normpath(str(self.directory)))
+            self.assertEqual([path.name for path in dialog.result_data["files"]], ["02.sql"])
+        finally:
+            dialog.close()
+
+        unsaved = main.ExecuteSqlDialog(profiles, "当前", str(self.directory), {})
+        try:
+            self.assertTrue(all(
+                unsaved.file_list.item(row).checkState() == Qt.CheckState.Checked
+                for row in range(unsaved.file_list.count())
+            ))
+        finally:
+            unsaved.close()
+
+    def test_button_uses_selection_dialog_and_starts_selected_configs(self):
         app = QApplication.instance() or QApplication([])
         path = self.write_sql("01.sql", "SELECT 1 FROM DUAL;")
         self.enterContext(patch.object(main, "CONFIG_FILE", str(self.directory / "config.json")))
         window = main.MainWindow()
+        other = {"user": "other", "password": "y", "conn_str": "otherdb"}
+        window.profiles = {"当前": dict(CONFIG), "其他": dict(other)}
+        window.current_profile = "当前"
+        window.combo_profile.addItem("当前")
+        window.combo_profile.addItem("其他")
+        window.combo_profile.setCurrentIndex(0)
         window.u_name.setText(CONFIG["user"])
         window.u_pwd.setText(CONFIG["password"])
         window.conn_str.setText(CONFIG["conn_str"])
-        with patch.object(main.QFileDialog, "getExistingDirectory", return_value=str(self.directory)) as picker, \
-                patch.object(main.QMessageBox, "exec", return_value=main.QMessageBox.StandardButton.No) as confirm, \
+        window.last_sql_dir = str(self.directory)
+
+        dialog = Mock()
+        dialog.exec.side_effect = [main.QDialog.DialogCode.Rejected, main.QDialog.DialogCode.Accepted]
+        dialog.result_data = None
+        with patch.object(main, "ExecuteSqlDialog", return_value=dialog) as factory, \
                 patch.object(window, "_start_script_worker") as start:
             window.btn_execute_sql.click()
             start.assert_not_called()
-            saved = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["last_sql_dir"], str(self.directory))
-            confirm.return_value = main.QMessageBox.StandardButton.Yes
+
+            dialog.result_data = {
+                "names": ["当前", "其他"],
+                "directory": str(self.directory),
+                "files": [path],
+            }
             window.btn_execute_sql.click()
-            self.assertEqual(picker.call_args_list[1].args[2], str(self.directory))
-            worker, action = start.call_args.args
-            self.assertEqual(worker.task_args, (CONFIG, [path]))
-            self.assertEqual(action, "SQL 执行")
+
+        profiles, current, start_dir, selections, parent = factory.call_args.args
+        self.assertEqual(current, "当前")
+        self.assertEqual(start_dir, str(self.directory))
+        self.assertEqual(profiles["当前"]["user"], CONFIG["user"])
+        self.assertIs(parent, window)
+        worker, action = start.call_args.args
+        configs, files = worker.task_args
+        self.assertEqual([config["name"] for config in configs], ["当前", "其他"])
+        self.assertEqual(configs[1]["conn_str"], "otherdb")
+        self.assertEqual(files, [path])
+        self.assertEqual(action, "SQL 执行")
+
+        saved = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+        key = main.sql_selection_key(str(self.directory))
+        self.assertEqual(saved["last_sql_dir"], str(self.directory))
+        self.assertEqual(saved["sql_file_selections"][key], ["01.sql"])
         window.close()
 
 

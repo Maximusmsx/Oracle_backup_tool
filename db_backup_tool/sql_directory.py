@@ -75,3 +75,33 @@ def execute_sql_files(config, files, progress, log):
         db.close()
     progress(100)
     return f"执行完成，共 {completed} 个 SQL 文件。"
+
+
+def execute_sql_files_for_configs(configs, files, progress, log):
+    """按配置顺序执行同一批 SQL；任一配置失败后停止。"""
+    if not configs:
+        raise ValueError("未选择执行配置")
+    if not files:
+        raise ValueError("未选择 SQL 文件")
+    total = len(configs)
+    completed = 0
+    for index, config in enumerate(configs):
+        name = config.get("name") or config.get("user") or f"配置{index + 1}"
+        base = index * 100 // total
+        span = (index + 1) * 100 // total - base
+
+        def scaled_progress(percent, base=base, span=span):
+            progress(base + percent * span // 100)
+
+        log(f"[{index + 1}/{total}] 开始执行配置：{name}")
+        try:
+            execute_sql_files(config, files, scaled_progress, log)
+        except Exception as error:
+            raise RuntimeError(
+                f"配置 [{name}] 执行失败：{error}\n已完成 {completed}/{total} 个配置。"
+            ) from error
+        completed += 1
+        log(f"[{index + 1}/{total}] 配置 [{name}] 执行完成")
+    if total == 1:
+        return f"执行完成，共 {len(files)} 个 SQL 文件。"
+    return f"执行完成，共 {total} 个配置，每个配置 {len(files)} 个 SQL 文件。"
