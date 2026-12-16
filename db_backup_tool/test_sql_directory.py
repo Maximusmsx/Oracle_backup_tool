@@ -130,10 +130,15 @@ class SqlDirectoryTest(unittest.TestCase):
                 "02.sql": Qt.CheckState.Checked,
                 "03.sql": Qt.CheckState.Unchecked,
             })
+            emitted = Mock()
+            dialog.execute_requested.connect(emitted)
+            dialog.show()
             dialog._confirm()
+            self.assertTrue(dialog.isVisible())
             self.assertEqual(dialog.result_data["names"], ["当前"])
             self.assertEqual(dialog.result_data["directory"], os.path.normpath(str(self.directory)))
             self.assertEqual([path.name for path in dialog.result_data["files"]], ["02.sql"])
+            emitted.assert_called_once_with(dialog.result_data)
         finally:
             dialog.close()
 
@@ -203,21 +208,23 @@ class SqlDirectoryTest(unittest.TestCase):
         window.last_sql_dir = str(self.directory)
 
         dialog = Mock()
-        dialog.exec.side_effect = [main.QDialog.DialogCode.Rejected, main.QDialog.DialogCode.Accepted]
-        dialog.result_data = None
+        dialog.exec.return_value = main.QDialog.DialogCode.Rejected
         with patch.object(main, "ExecuteSqlDialog", return_value=dialog) as factory, \
                 patch.object(window, "_start_script_worker") as start:
             window.btn_execute_sql.click()
             start.assert_not_called()
+            dialog.execute_requested.connect.assert_called_once()
 
-            dialog.result_data = {
+            profiles, current, start_dir, selections, parent = factory.call_args.args
+            window.execute_sql_dialog = dialog
+            window.start_sql_execution({
                 "names": ["当前", "其他"],
                 "directory": str(self.directory),
                 "files": [path],
-            }
-            window.btn_execute_sql.click()
+            }, profiles)
 
-        profiles, current, start_dir, selections, parent = factory.call_args.args
+        dialog.set_execution_running.assert_called_once_with(True)
+        self.assertIs(window.execute_sql_dialog, dialog)
         self.assertEqual(current, "当前")
         self.assertEqual(start_dir, str(self.directory))
         self.assertEqual(profiles["当前"]["user"], CONFIG["user"])

@@ -260,6 +260,8 @@ def sql_objects_summary(objects, error):
 class ExecuteSqlDialog(QDialog):
     """执行 SQL 前选择目标配置、脚本目录和目录内文件。"""
 
+    execute_requested = pyqtSignal(dict)
+
     def __init__(self, profiles, current_name, directory, selections, parent=None):
         super().__init__(parent)
         self.profiles = profiles
@@ -329,13 +331,18 @@ class ExecuteSqlDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认执行")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.confirm_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.confirm_button.setText("确认执行")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("关闭")
         buttons.accepted.connect(self._confirm)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
         self._load_files()
+
+    def set_execution_running(self, running):
+        self.confirm_button.setEnabled(not running)
+        self.confirm_button.setText("执行中..." if running else "确认执行")
 
     def _browse(self):
         current = self.path_edit.text().strip()
@@ -476,7 +483,7 @@ class ExecuteSqlDialog(QDialog):
             "directory": os.path.normpath(directory),
             "files": files,
         }
-        self.accept()
+        self.execute_requested.emit(self.result_data)
 
 
 class ProfileSelectionTree(QTreeWidget):
@@ -1663,9 +1670,18 @@ class MainWindow(QMainWindow):
             return
         start_dir = self.last_sql_dir or self.dir_path.text().strip()
         dialog = ExecuteSqlDialog(profiles, current, start_dir, self.sql_file_selections, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.result_data:
+        dialog.execute_requested.connect(lambda result: self.start_sql_execution(result, profiles))
+        self.execute_sql_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            if getattr(self, "execute_sql_dialog", None) is dialog:
+                self.execute_sql_dialog = None
+
+    def start_sql_execution(self, result, profiles):
+        """Start the SQL worker while keeping its selection dialog open."""
+        if self._script_busy("执行 SQL"):
             return
-        result = dialog.result_data
         directory = result["directory"]
         files = result["files"]
         self.last_sql_dir = directory
@@ -1681,6 +1697,9 @@ class MainWindow(QMainWindow):
                 "password": profile["password"],
                 "conn_str": profile["conn_str"].strip(),
             })
+        dialog = getattr(self, "execute_sql_dialog", None)
+        if dialog:
+            dialog.set_execution_running(True)
         self._start_script_worker(
             DatabaseScriptWorker(execute_sql_files_for_configs, configs, files), "SQL 执行")
 
@@ -1703,13 +1722,17 @@ class MainWindow(QMainWindow):
     def on_restore_finished(self, success, message):
         for widget in self._restore_disabled_widgets:
             widget.setEnabled(True)
+        dialog = getattr(self, "execute_sql_dialog", None)
+        if dialog:
+            dialog.set_execution_running(False)
         self._loaded_table_identity = None
         self._build_tree(saved_selections=self._collect_selections())
         self.log_output.append(message)
+        parent = dialog if dialog and self._script_action == "SQL 执行" else self
         if success:
-            QMessageBox.information(self, f"{self._script_action}完成", message)
+            QMessageBox.information(parent, f"{self._script_action}完成", message)
         else:
-            QMessageBox.critical(self, f"{self._script_action}未完成", message)
+            QMessageBox.critical(parent, f"{self._script_action}未完成", message)
 
     def start_comparison(self):
         if self._restore_running():
