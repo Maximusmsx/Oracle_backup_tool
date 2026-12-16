@@ -28,6 +28,14 @@ params = [
     "--hidden-import=cryptography.hazmat.backends.openssl.backend",
 ]
 
+# 内嵌与回归测试工具完全相同的便携版 Beyond Compare 3。
+bc_dir = os.path.join(current_dir, "BeyondCompare3")
+if os.path.isfile(os.path.join(bc_dir, "BCompare.exe")):
+    params.append(f"--add-data={bc_dir}{os.pathsep}BeyondCompare3")
+    print("[INFO] 将内嵌 Beyond Compare 3")
+else:
+    print("[WARN] 未找到 BeyondCompare3/BCompare.exe，EXE 将不含内置 Beyond Compare")
+
 # Some Python runtimes require this certificate beside their bundled ssl module.
 ssl_certificate = os.path.join(os.path.dirname(ssl.__file__), "codex-rejected-cas.pem")
 if os.path.isfile(ssl_certificate):

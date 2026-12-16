@@ -121,8 +121,9 @@ class SqlDirectoryTest(unittest.TestCase):
             }
             self.assertEqual(config_states, {"当前": Qt.CheckState.Checked, "其他": Qt.CheckState.Unchecked})
             file_states = {
-                dialog.file_list.item(row).text(): dialog.file_list.item(row).checkState()
-                for row in range(dialog.file_list.count())
+                dialog.file_list.topLevelItem(row).text(0):
+                    dialog.file_list.topLevelItem(row).checkState(0)
+                for row in range(dialog.file_list.topLevelItemCount())
             }
             self.assertEqual(file_states, {
                 "01.sql": Qt.CheckState.Unchecked,
@@ -139,11 +140,51 @@ class SqlDirectoryTest(unittest.TestCase):
         unsaved = main.ExecuteSqlDialog(profiles, "当前", str(self.directory), {})
         try:
             self.assertTrue(all(
-                unsaved.file_list.item(row).checkState() == Qt.CheckState.Checked
-                for row in range(unsaved.file_list.count())
+                unsaved.file_list.topLevelItem(row).checkState(0) == Qt.CheckState.Checked
+                for row in range(unsaved.file_list.topLevelItemCount())
             ))
         finally:
             unsaved.close()
+
+    def test_inspect_sql_file_uses_create_header_not_filename(self):
+        path = self.write_sql(
+            "02_wrong_name.sql",
+            "CREATE OR REPLACE PACKAGE BODY real_pkg AS\nBEGIN NULL; END;\n/")
+        objects, error = sql_directory.inspect_sql_file(path)
+        self.assertEqual(error, "")
+        self.assertEqual(objects, [{"owner": None, "type": "PACKAGE BODY", "name": "REAL_PKG"}])
+
+    def test_fetch_object_source_uses_source_for_plsql_and_metadata_for_other_objects(self):
+        self.cursor.fetchall.return_value = [("PACKAGE BODY real_pkg AS\n",), ("BEGIN NULL; END;\n",)]
+        source = sql_directory.fetch_object_source(CONFIG, "PACKAGE BODY", "REAL_PKG")
+        self.assertEqual(source, "CREATE OR REPLACE PACKAGE BODY real_pkg AS\nBEGIN NULL; END;\n")
+
+        self.db.get_ddl.return_value = "CREATE TABLE T (X NUMBER);\n"
+        ddl = sql_directory.fetch_object_source(CONFIG, "TABLE", "T")
+        self.assertEqual(ddl, "CREATE TABLE T (X NUMBER);\n")
+        self.db.get_ddl.assert_called_once_with("TABLE", "T")
+
+    def test_compare_object_fetches_parsed_database_object_and_launches_bc(self):
+        app = QApplication.instance() or QApplication([])
+        path = self.write_sql(
+            "02_wrong_name.sql",
+            "CREATE OR REPLACE PACKAGE BODY real_pkg AS\nBEGIN NULL; END;\n/")
+        dialog = main.ExecuteSqlDialog({"当前": dict(CONFIG)}, "当前", str(self.directory), {})
+        try:
+            item = dialog.file_list.topLevelItem(0)
+            self.assertIn("REAL_PKG（PACKAGE BODY）", item.text(1))
+            self.assertEqual(dialog.file_list.itemWidget(item, 2).text(), "差异对比")
+            left = self.directory / "db_left.sql"
+            left.write_text("database source", encoding="utf-8")
+            with patch.object(main, "fetch_object_source", return_value="database source") as fetch, \
+                    patch.object(main, "write_database_source", return_value=left) as write_left, \
+                    patch.object(main, "launch_compare") as launch:
+                dialog.compare_object(item)
+            fetch.assert_called_once_with(CONFIG, "PACKAGE BODY", "REAL_PKG")
+            write_left.assert_called_once_with("database source", "PACKAGE BODY", "REAL_PKG")
+            launch.assert_called_once_with(left, path)
+        finally:
+            dialog.close()
 
     def test_button_uses_selection_dialog_and_starts_selected_configs(self):
         app = QApplication.instance() or QApplication([])

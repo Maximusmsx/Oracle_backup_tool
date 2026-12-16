@@ -14,7 +14,9 @@ from db_logic import DatabaseManager, export_ddl_task, OBJECT_CATEGORIES, valida
 from git_backup import protect_secret, reveal_secret, validate_git_config, upload_backup
 from backup_compare import generate_comparison
 from backup_restore import scan_backup, restore_backup
-from sql_directory import execute_sql_files_for_configs, list_sql_files
+from sql_directory import (execute_sql_files_for_configs, list_sql_files, inspect_sql_file,
+                           fetch_object_source)
+from diff_compare import install_bundled_bc, launch_compare, write_database_source
 
 PLACEHOLDER_DATA = "__placeholder__"
 
@@ -241,6 +243,20 @@ def sql_selection_key(directory):
     return os.path.normcase(os.path.normpath(str(directory)))
 
 
+def sql_object_caption(obj):
+    name = f"{obj['owner']}.{obj['name']}" if obj.get("owner") else obj["name"]
+    return f"{name}（{obj['type']}）"
+
+
+def sql_objects_summary(objects, error):
+    if error:
+        return "解析失败"
+    if not objects:
+        return "未识别对象"
+    captions = [sql_object_caption(obj) for obj in objects]
+    return "；".join(captions[:3]) + (f" 等 {len(captions)} 个对象" if len(captions) > 3 else "")
+
+
 class ExecuteSqlDialog(QDialog):
     """执行 SQL 前选择目标配置、脚本目录和目录内文件。"""
 
@@ -296,7 +312,13 @@ class ExecuteSqlDialog(QDialog):
         file_head.addWidget(btn_invert)
         right_layout.addLayout(file_head)
 
-        self.file_list = QListWidget()
+        self.file_list = QTreeWidget()
+        self.file_list.setColumnCount(3)
+        self.file_list.setHeaderLabels(["文件选择", "对象名", "操作"])
+        self.file_list.setRootIsDecorated(False)
+        self.file_list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.file_list.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.file_list.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         right_layout.addWidget(self.file_list, 1)
         self.file_status = QLabel("")
         self.file_status.setStyleSheet("color: #A16207;")
@@ -339,24 +361,34 @@ class ExecuteSqlDialog(QDialog):
             self.file_status.setText(f"目录读取失败：{error}")
             return
         saved = self.selections.get(sql_selection_key(directory))
+        object_role = Qt.ItemDataRole.UserRole + 1
         for path in files:
-            item = QListWidgetItem(path.name)
+            objects, error = inspect_sql_file(path)
+            summary = sql_objects_summary(objects, error)
+            item = QTreeWidgetItem(self.file_list, [path.name, summary, ""])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if saved is None or path.name in saved
+            item.setCheckState(0, Qt.CheckState.Checked if saved is None or path.name in saved
                                else Qt.CheckState.Unchecked)
-            item.setData(Qt.ItemDataRole.UserRole, path)
-            self.file_list.addItem(item)
+            item.setData(0, Qt.ItemDataRole.UserRole, path)
+            item.setData(0, object_role, {"objects": objects, "error": error})
+            item.setToolTip(1, error or "；".join(sql_object_caption(obj) for obj in objects) or "未在 SQL 内容中识别到 CREATE 对象")
+            compare_button = QPushButton("差异对比")
+            compare_button.setFixedWidth(78)
+            compare_button.setEnabled(bool(objects) and not error)
+            compare_button.setToolTip("左侧：数据库当前对象代码；右侧：该 SQL 文件代码")
+            compare_button.clicked.connect(lambda checked=False, row_item=item: self.compare_object(row_item))
+            self.file_list.setItemWidget(item, 2, compare_button)
         self.file_status.setText("" if files else "该目录下没有 SQL 文件")
 
     def _set_all_files(self, state):
-        for row in range(self.file_list.count()):
-            self.file_list.item(row).setCheckState(state)
+        for row in range(self.file_list.topLevelItemCount()):
+            self.file_list.topLevelItem(row).setCheckState(0, state)
 
     def _invert_files(self):
-        for row in range(self.file_list.count()):
-            item = self.file_list.item(row)
-            item.setCheckState(Qt.CheckState.Unchecked
-                               if item.checkState() == Qt.CheckState.Checked else Qt.CheckState.Checked)
+        for row in range(self.file_list.topLevelItemCount()):
+            item = self.file_list.topLevelItem(row)
+            item.setCheckState(0, Qt.CheckState.Unchecked
+                               if item.checkState(0) == Qt.CheckState.Checked else Qt.CheckState.Checked)
 
     def selected_config_names(self):
         return [self.config_tree.topLevelItem(row).text(0)
@@ -364,9 +396,53 @@ class ExecuteSqlDialog(QDialog):
                 if self.config_tree.topLevelItem(row).checkState(0) == Qt.CheckState.Checked]
 
     def selected_files(self):
-        return [self.file_list.item(row).data(Qt.ItemDataRole.UserRole)
-                for row in range(self.file_list.count())
-                if self.file_list.item(row).checkState() == Qt.CheckState.Checked]
+        return [self.file_list.topLevelItem(row).data(0, Qt.ItemDataRole.UserRole)
+                for row in range(self.file_list.topLevelItemCount())
+                if self.file_list.topLevelItem(row).checkState(0) == Qt.CheckState.Checked]
+
+    def compare_object(self, item):
+        inspection = item.data(0, Qt.ItemDataRole.UserRole + 1) or {}
+        if inspection.get("error"):
+            QMessageBox.warning(self, "无法对比", f"SQL 文件解析失败：{inspection['error']}")
+            return
+        objects = inspection.get("objects", [])
+        if not objects:
+            QMessageBox.warning(self, "无法对比", "未在 SQL 内容中识别到可对比的数据库对象。")
+            return
+        if len(objects) > 1:
+            captions = [sql_object_caption(obj) for obj in objects]
+            caption, ok = QInputDialog.getItem(
+                self, "选择对比对象", "该 SQL 文件包含多个对象，请选择要对比的对象：", captions, 0, False)
+            if not ok:
+                return
+            obj = objects[captions.index(caption)]
+        else:
+            obj = objects[0]
+
+        names = self.selected_config_names()
+        if not names:
+            QMessageBox.warning(self, "未选择配置", "请至少勾选一个配置；勾选多个时以第一个配置为准。")
+            return
+        profile = self.profiles.get(names[0], {})
+        if not profile.get("user", "").strip() or not profile.get("password") \
+                or not profile.get("conn_str", "").strip():
+            QMessageBox.warning(self, "配置不完整", f"配置 [{names[0]}] 的数据库连接信息不完整。")
+            return
+        config = {
+            "user": profile["user"].strip(),
+            "password": profile["password"],
+            "conn_str": profile["conn_str"].strip(),
+        }
+        path = item.data(0, Qt.ItemDataRole.UserRole)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            source = fetch_object_source(config, obj["type"], obj["name"])
+            left = write_database_source(source, obj["type"], obj["name"])
+            launch_compare(left, path)
+        except Exception as error:
+            QMessageBox.warning(self, "无法对比", str(error))
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _confirm(self):
         directory = self.path_edit.text().strip()
@@ -379,7 +455,7 @@ class ExecuteSqlDialog(QDialog):
         if not directory or not os.path.isdir(directory):
             QMessageBox.warning(self, "目录无效", "请选择有效的 SQL 文件目录。")
             return
-        if self.file_list.count() == 0:
+        if self.file_list.topLevelItemCount() == 0:
             QMessageBox.warning(self, "没有 SQL 文件", "该目录下没有 SQL 文件。")
             return
         files = self.selected_files()
@@ -1907,6 +1983,11 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    try:
+        install_bundled_bc()
+    except OSError as error:
+        QMessageBox.critical(None, "无法初始化 BeyondCompare", f"请将程序放在可写目录：{error}")
+        sys.exit(2)
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

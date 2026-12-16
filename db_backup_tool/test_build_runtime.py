@@ -32,6 +32,11 @@ class BuildRuntimeTest(unittest.TestCase):
         self.assertEqual(files, ["oci.dll", "oraociei19.dll", "orannzsbb19.dll", "oraons.dll",
                                  "BASIC_LICENSE", "BASIC_README"])
 
+    def test_beyond_compare_is_bundled_when_present(self):
+        with patch("os.path.isfile", return_value=True):
+            result = runpy.run_path(str(Path(__file__).with_name("build_exe.py")))
+        self.assertTrue(any(p.endswith(os.pathsep + "BeyondCompare3") for p in result["params"]))
+
     def test_incomplete_or_wrong_client_is_rejected(self):
         with patch("os.path.isfile", side_effect=lambda p: Path(p).name == "oci.dll"):
             with self.assertRaisesRegex(FileNotFoundError, "oraociei19.dll"):

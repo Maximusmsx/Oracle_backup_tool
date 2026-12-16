@@ -2,8 +2,13 @@
 from itertools import islice
 from pathlib import Path
 
-from backup_restore import COMPILE_TYPES, check_compilation, created_object, identifier, split_sql, sql_tokens
+from backup_restore import (COMPILE_TYPES, RESTORE_TYPES, check_compilation, created_object,
+                            identifier, split_sql, sql_tokens)
 from db_logic import DatabaseManager
+
+
+USER_SOURCE_TYPES = {"FUNCTION", "PROCEDURE", "PACKAGE", "PACKAGE BODY",
+                     "TRIGGER", "TYPE", "TYPE BODY"}
 
 
 def list_sql_files(directory):
@@ -11,6 +16,79 @@ def list_sql_files(directory):
         (path for path in Path(directory).iterdir() if path.suffix.lower() == ".sql" and path.is_file()),
         key=lambda path: (path.name.casefold(), path.name),
     )
+
+
+def sql_create_objects(text):
+    """Find CREATE object headers in a script without relying on its file name."""
+    objects = []
+    pending = None
+
+    def finish(tokens):
+        if not tokens:
+            return
+        words = [token[0].upper() for token in tokens]
+        if words[0] != "CREATE":
+            return
+        owner, key = created_object(tokens, words)
+        if key and not any(obj["type"] == key[0] and obj["name"] == key[1] for obj in objects):
+            objects.append({"owner": owner, "type": key[0], "name": key[1]})
+
+    for token in sql_tokens(text):
+        if token[0].upper() == "CREATE":
+            if pending:
+                finish(pending)
+            pending = [token]
+            continue
+        if pending is not None:
+            pending.append(token)
+            if len(pending) >= 12:
+                finish(pending)
+                pending = None
+    if pending:
+        finish(pending)
+    return objects
+
+
+def inspect_sql_file(path):
+    """Return (created_objects, parse_error) for display in the SQL file list."""
+    try:
+        return sql_create_objects(path.read_text(encoding="utf-8-sig")), ""
+    except (OSError, ValueError) as error:
+        return [], str(error)
+
+
+def fetch_object_source(config, object_type, object_name):
+    """Read current-schema object code; PL/SQL uses its stored source text."""
+    if object_type not in RESTORE_TYPES:
+        raise ValueError(f"暂不支持对比 {object_type} 类型对象")
+    db = DatabaseManager(config["user"], config["password"], config["conn_str"])
+    try:
+        ok, message = db.connect()
+        if not ok:
+            raise ValueError(f"数据库连接失败：{message}")
+        with db.conn.cursor() as cursor:
+            cursor.execute("SELECT USER, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
+            user, schema = cursor.fetchone()
+            if user != schema or user != identifier(config["user"]):
+                raise ValueError("实际连接用户或当前 schema 与目标配置不一致")
+            if object_type in USER_SOURCE_TYPES:
+                cursor.execute(
+                    "SELECT text FROM user_source WHERE name = :1 AND type = :2 ORDER BY line",
+                    [object_name, object_type],
+                )
+                rows = cursor.fetchall()
+            else:
+                rows = []
+        if object_type in USER_SOURCE_TYPES:
+            if not rows:
+                raise ValueError(f"数据库中不存在 {object_type} {object_name}")
+            return "CREATE OR REPLACE " + "".join(str(row[0]) for row in rows)
+        ddl = db.get_ddl(object_type, object_name)
+        if not ddl.strip() or ddl.startswith("-- Error"):
+            raise ValueError(ddl.strip() or f"数据库中不存在 {object_type} {object_name}")
+        return ddl
+    finally:
+        db.close()
 
 
 def execute_sql_files(config, files, progress, log):
