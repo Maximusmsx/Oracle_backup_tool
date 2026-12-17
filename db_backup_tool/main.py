@@ -17,6 +17,8 @@ from backup_restore import scan_backup, restore_backup
 from sql_directory import (execute_sql_files_for_configs, list_sql_files, inspect_sql_file,
                            fetch_object_source)
 from diff_compare import install_bundled_bc, launch_compare, write_database_source
+from path_replacement_qt import PathReplacementDialog
+from path_replacements import replace_text
 
 PLACEHOLDER_DATA = "__placeholder__"
 
@@ -344,8 +346,11 @@ class ExecuteSqlDialog(QDialog):
         self.confirm_button.setEnabled(not running)
         self.confirm_button.setText("执行中..." if running else "确认执行")
 
+    def effective_directory(self):
+        return replace_text(self.path_edit.text().strip())
+
     def _browse(self):
-        current = self.path_edit.text().strip()
+        current = self.effective_directory()
         chosen = QFileDialog.getExistingDirectory(
             self, "选择存放 SQL 文件的目录", current if os.path.isdir(current) else "")
         if chosen:
@@ -354,7 +359,7 @@ class ExecuteSqlDialog(QDialog):
 
     def _load_files(self):
         self.file_list.clear()
-        directory = self.path_edit.text().strip()
+        directory = self.effective_directory()
         self._loaded_directory = directory
         if not directory:
             self.file_status.setText("请选择 SQL 文件目录")
@@ -452,9 +457,11 @@ class ExecuteSqlDialog(QDialog):
             QApplication.restoreOverrideCursor()
 
     def _confirm(self):
-        directory = self.path_edit.text().strip()
+        configured_directory = self.path_edit.text().strip()
+        directory = self.effective_directory()
         if sql_selection_key(directory) != sql_selection_key(self._loaded_directory):
             self._load_files()
+            directory = self.effective_directory()
         names = self.selected_config_names()
         if not names:
             QMessageBox.warning(self, "未选择配置", "请至少勾选一个配置。")
@@ -480,7 +487,7 @@ class ExecuteSqlDialog(QDialog):
             return
         self.result_data = {
             "names": names,
-            "directory": os.path.normpath(directory),
+            "directory": os.path.normpath(configured_directory),
             "files": files,
         }
         self.execute_requested.emit(self.result_data)
@@ -781,6 +788,11 @@ class MainWindow(QMainWindow):
         )
         self.btn_delete_profile.clicked.connect(self.delete_current_profile)
         h0.addWidget(self.btn_delete_profile)
+        self.btn_path_replacement = QPushButton("路径替换")
+        self.btn_path_replacement.setFixedWidth(90)
+        self.btn_path_replacement.setToolTip("设置本机注册表路径替换；运行时使用替换后的路径，不写回配置文件")
+        self.btn_path_replacement.clicked.connect(self.edit_path_replacements)
+        h0.addWidget(self.btn_path_replacement)
         layout.addLayout(h0)
 
         # 1. 数据库连接
@@ -1560,7 +1572,7 @@ class MainWindow(QMainWindow):
         self.btn_git_upload.setEnabled(False)
         self.btn_export.setEnabled(False)
         self.btn_all_export.setEnabled(False)
-        self.git_worker = GitUploadWorker(self.dir_path.text().strip(), options)
+        self.git_worker = GitUploadWorker(replace_text(self.dir_path.text().strip()), options)
         self.git_worker.log.connect(self.log_output.append)
         self.git_worker.finished.connect(self.on_git_upload_finished)
         self.git_worker.start()
@@ -1585,8 +1597,14 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.critical(self, "Git 上传失败", message)
 
+    def edit_path_replacements(self):
+        dialog = PathReplacementDialog(self)
+        if dialog.exec():
+            self.log_output.append("路径替换设置已保存到本机注册表")
+
     def browse_directory(self):
-        d = QFileDialog.getExistingDirectory(self, "选择备份目录", self.dir_path.text().strip())
+        current = replace_text(self.dir_path.text().strip())
+        d = QFileDialog.getExistingDirectory(self, "选择备份目录", current)
         if d:
             self.dir_path.setText(d)
 
@@ -1601,7 +1619,7 @@ class MainWindow(QMainWindow):
         if not config:
             return
         directory = QFileDialog.getExistingDirectory(self, "选择要恢复的备份日期目录（yyyy-mm-dd）",
-                                                     self.dir_path.text().strip())
+                                                     replace_text(self.dir_path.text().strip()))
         if not directory:
             return
         try:
@@ -1669,7 +1687,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "没有配置", "请先填写或保存一个数据库连接配置。")
             return
         start_dir = self.last_sql_dir or self.dir_path.text().strip()
-        dialog = ExecuteSqlDialog(profiles, current, start_dir, self.sql_file_selections, self)
+        sql_selections = dict(self.sql_file_selections)
+        for directory, selected_files in self.sql_file_selections.items():
+            sql_selections.setdefault(sql_selection_key(replace_text(directory)), selected_files)
+        dialog = ExecuteSqlDialog(profiles, current, start_dir, sql_selections, self)
         dialog.execute_requested.connect(lambda result: self.start_sql_execution(result, profiles))
         self.execute_sql_dialog = dialog
         try:
@@ -1757,7 +1778,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(False)
         self.btn_all_export.setEnabled(False)
         self.btn_git_upload.setEnabled(False)
-        self.compare_worker = CompareWorker(self.dir_path.text().strip(), daily, options)
+        self.compare_worker = CompareWorker(replace_text(self.dir_path.text().strip()), daily, options)
         self.compare_worker.log.connect(self.log_output.append)
         self.compare_worker.finished.connect(self.on_comparison_finished)
         self.compare_worker.start()
@@ -1875,7 +1896,7 @@ class MainWindow(QMainWindow):
             "conn_str": self.conn_str.text(),
         }
         self.worker = BackupWorker(
-            db_cfg, self.dir_path.text(), selected,
+            db_cfg, replace_text(self.dir_path.text()), selected,
             name_filter=self.filter_input.text().strip(),
             table_exports=table_exports,
             daily_subdir=self.daily_subdir.isChecked(),
@@ -1934,6 +1955,7 @@ class MainWindow(QMainWindow):
                     for name in selected_names}
         commit_message = dialog.commit_message()
         for profile in profiles.values():
+            profile["export_dir"] = replace_text(profile.get("export_dir", ""))
             profile["git"]["commit_message"] = commit_message
         self.btn_all_export.setText("停止")
         self.btn_all_export.setStyleSheet(
