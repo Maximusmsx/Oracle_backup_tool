@@ -867,7 +867,7 @@ class MainWindow(QMainWindow):
         git_auth_row.addWidget(QLabel("密码／Token"))
         self.git_password = QLineEdit()
         self.git_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.git_password.setPlaceholderText("GitHub 使用 Token；保存时绑定当前 Windows 用户加密")
+        self.git_password.setPlaceholderText("GitHub 使用 Token；加密保存，可跨电脑读取")
         git_auth_row.addWidget(self.git_password)
         self.btn_git_upload = QPushButton("上传现有备份")
         self.btn_git_upload.clicked.connect(self.start_git_upload)

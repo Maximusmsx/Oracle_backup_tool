@@ -96,6 +96,9 @@ class GitBackupTest(unittest.TestCase):
             self.assertIn("未变化", upload_backup(str(self.backup), self.options, Mock()))
             self.assertEqual(head, self.repo.refs[b"refs/heads/main"])
         self.assertEqual(reveal_secret(self.options["password_protected"]), "example-secret")
+        self.assertTrue(self.options["password_protected"].startswith("portable:v1:"))
+        legacy = base64.b64encode(git_backup._crypt_secret(b"example-secret")).decode("ascii")
+        self.assertEqual(reveal_secret(legacy), "example-secret")
         self.assertNotIn("example-secret", json.dumps(self.options))
 
     def test_git_pool_follows_system_proxy_and_bypass(self):

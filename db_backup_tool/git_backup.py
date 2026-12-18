@@ -23,6 +23,19 @@ class GitBackupError(Exception):
     pass
 
 
+PORTABLE_PREFIX = "portable:v1:"
+PORTABLE_KEY = b"kJp0cySCzvBAtPeCVV4r_xobEhmyI-hD3Z8JHWo1PiE="
+_portable_cipher = None
+
+
+def _get_portable_cipher():
+    global _portable_cipher
+    if _portable_cipher is None:
+        from cryptography.fernet import Fernet
+        _portable_cipher = Fernet(PORTABLE_KEY)
+    return _portable_cipher
+
+
 def _is_network_error(error):
     # dulwich wraps transport failures in GitProtocolError; walk the chain for the real cause.
     seen = set()
@@ -74,16 +87,25 @@ def _crypt_secret(value, decrypt=False):
 
 
 def protect_secret(value):
-    return base64.b64encode(_crypt_secret(value.encode("utf-8"))).decode("ascii") if value else ""
+    if not value:
+        return ""
+    token = _get_portable_cipher().encrypt(value.encode("utf-8")).decode("ascii")
+    return PORTABLE_PREFIX + token
 
 
 def reveal_secret(value):
     if not value:
         return ""
+    if value.startswith(PORTABLE_PREFIX):
+        token = value[len(PORTABLE_PREFIX):].encode("ascii")
+        try:
+            return _get_portable_cipher().decrypt(token).decode("utf-8")
+        except Exception:
+            raise GitBackupError("Git 凭据无法解密，请重新填写密码／Token") from None
     try:
         return _crypt_secret(base64.b64decode(value, validate=True), decrypt=True).decode("utf-8")
     except Exception:
-        raise GitBackupError("Git 凭据无法解密，请在当前 Windows 用户下重新填写密码／Token") from None
+        raise GitBackupError("Git 凭据无法解密，请重新填写并保存一次密码／Token") from None
 
 
 def validate_git_config(options):
