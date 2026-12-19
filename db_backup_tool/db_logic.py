@@ -5,6 +5,80 @@ import sys
 import glob
 import datetime
 import decimal
+import time
+import tempfile
+
+
+def _retry_op(fn, retries=20, delay=0.5):
+    """对单个文件操作重试，容忍 Google Drive/杀毒软件短暂持有句柄。"""
+    last_err = None
+    for _ in range(retries):
+        try:
+            return fn()
+        except OSError as e:
+            last_err = e
+            time.sleep(delay)
+    raise last_err
+
+
+def _sync_tree_into(staging, target, log_callback=None):
+    """把 staging 目录的内容合并进 target：覆盖/新增文件，删除 target 中
+    staging 里已不存在的 .sql 文件。所有操作带重试，适配 Google Drive 等
+    云同步目录。"""
+    _retry_op(lambda: os.makedirs(target, exist_ok=True))
+    for entry in os.listdir(staging):
+        s = os.path.join(staging, entry)
+        t = os.path.join(target, entry)
+        if os.path.isdir(s):
+            _retry_op(lambda s=s, t=t: os.makedirs(t, exist_ok=True))
+            src_files = set(os.listdir(s))
+            for old in os.listdir(t):
+                if old not in src_files and old.lower().endswith(".sql"):
+                    try:
+                        _retry_op(lambda p=os.path.join(t, old): os.remove(p), retries=5)
+                    except OSError:
+                        pass  # 删不掉的陈旧文件不阻断备份
+            for f in src_files:
+                sf = os.path.join(s, f)
+                tf = os.path.join(t, f)
+                if os.path.isfile(sf):
+                    _retry_op(lambda sf=sf, tf=tf: shutil.copy2(sf, tf))
+        elif os.path.isfile(s):
+            _retry_op(lambda s=s, t=t: shutil.copy2(s, t))
+
+
+def _recreate_dir(path, retries=10, delay=0.5):
+    """删除并重建目录。Windows 上杀毒/云同步/索引程序会短暂持有句柄，
+    导致 rmtree 后目录处于"待删除"状态、立刻 makedirs 报 WinError 5，
+    因此带重试。"""
+    last_err = None
+    for _ in range(retries):
+        try:
+            if os.path.exists(path):
+                shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                os.makedirs(path)
+                return
+            # rmtree 没删干净（有文件被占用），清空重来
+            for entry in os.listdir(path):
+                fp = os.path.join(path, entry)
+                try:
+                    if os.path.isdir(fp) and not os.path.islink(fp):
+                        shutil.rmtree(fp, ignore_errors=True)
+                    else:
+                        os.remove(fp)
+                except OSError:
+                    pass
+            if not os.listdir(path):
+                return  # 目录已空，直接复用
+        except OSError as e:
+            last_err = e
+        time.sleep(delay)
+    if os.path.exists(path):
+        return  # 目录存在即可复用，旧文件会被同名覆盖
+    if last_err:
+        raise last_err
+    os.makedirs(path)
 
 # ── Thick 模式（读取 tnsnames.ora / TNS 别名）──────────────────
 _thick_initialized = False
@@ -736,9 +810,15 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
     if date_folder:
         export_dir = os.path.join(export_dir, date_folder)
     log_callback(f"备份目录：{export_dir}")
+    final_export_dir = export_dir
+    # 先导出到本地临时目录，最后整体同步进备份目录，
+    # 避免 Google Drive 等云同步客户端在写入过程中持有文件句柄导致 WinError 5
+    staging_dir = tempfile.mkdtemp(prefix="dbbackup_")
+    export_dir = staging_dir
     db = DatabaseManager(config["user"], config["password"], config["conn_str"])
     ok, msg = db.connect()
     if not ok:
+        shutil.rmtree(staging_dir, ignore_errors=True)
         raise Exception(f"Database connection failed: {msg}")
 
     def _apply_filter(names):
@@ -776,18 +856,28 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
         log_callback(f"找到 {total} 个对象/表待导出...")
         current = 0
         exported_files = []
+        flushed = False
+
+        def _flush_to_final():
+            """把临时目录中已导出的内容同步进正式备份目录（带重试）。"""
+            nonlocal flushed, export_dir
+            if flushed or not os.listdir(export_dir):
+                return
+            log_callback(f"正在同步到备份目录：{final_export_dir}")
+            _sync_tree_into(export_dir, final_export_dir, log_callback)
+            export_dir = final_export_dir
+            flushed = True
 
         for oracle_type, names in target_list:
             folder_name = oracle_type.replace(" ", "_")
             type_dir = os.path.join(export_dir, folder_name)
-            if os.path.exists(type_dir):
-                shutil.rmtree(type_dir)
-            os.makedirs(type_dir)
+            _recreate_dir(type_dir)
             log_callback(f"正在导出 {oracle_type} ({len(names)} 个)...")
 
             for name in names:
                 if should_stop and should_stop():
                     log_callback("用户已取消，导出中止。")
+                    _flush_to_final()
                     return f"已中止，已完成 {current}/{total} 个对象/表。"
                 ddl = db.get_ddl(oracle_type, name)
                 with open(os.path.join(type_dir, f"{name}.sql"), "w", encoding="utf-8") as f:
@@ -798,13 +888,12 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
 
         if table_exports:
             data_dir = os.path.join(export_dir, "DATA")
-            if os.path.exists(data_dir):
-                shutil.rmtree(data_dir)
-            os.makedirs(data_dir)
+            _recreate_dir(data_dir)
             log_callback(f"正在导出表数据 ({len(table_exports)} 张表)...")
             for item in table_exports:
                 if should_stop and should_stop():
                     log_callback("用户已取消，导出中止。")
+                    _flush_to_final()
                     return f"已中止，已完成 {current}/{total} 个对象/表。"
                 table_name = item["table"]
                 where_clause = item.get("where", "")
@@ -815,12 +904,14 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
                     should_stop=should_stop,
                 )
                 if should_stop and should_stop():
+                    _flush_to_final()
                     return f"已中止，已完成 {current}/{total} 个对象/表；未上传 Git。"
                 exported_files.append(f"DATA/{table_name}.sql")
                 log_callback(f"  {table_name}: 已导出 {rows} 行")
                 current += 1
                 progress_callback(int(current / total * 100))
 
+        _flush_to_final()
         message = f"导出成功，共导出 {total} 个对象/表。"
         if git_config and git_config.get("enabled"):
             if should_stop and should_stop():
@@ -837,11 +928,11 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
                             raise ValueError("Git 本地备份目录不合法")
                         if os.path.isdir(target):
                             for old_file in glob.glob(os.path.join(target, "*.sql")):
-                                os.remove(old_file)
+                                _retry_op(lambda p=old_file: os.remove(p), retries=5)
                     for name in snapshot_files:
                         target = os.path.join(backup_root, name)
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        shutil.copy2(os.path.join(export_dir, name), target)
+                        _retry_op(lambda t=target: os.makedirs(os.path.dirname(t), exist_ok=True))
+                        _retry_op(lambda s=os.path.join(export_dir, name), t=target: shutil.copy2(s, t))
                 exported_files = collect_backup_files(backup_root)
                 git_message = upload_backup(backup_root, git_config, log_callback,
                                             files=exported_files,
@@ -855,4 +946,5 @@ def export_ddl_task(config, export_dir, selected_objects, progress_callback, log
         return message
     finally:
         db.close()
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
